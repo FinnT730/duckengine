@@ -4,6 +4,7 @@ use bevy::prelude::*;
 pub struct Player {
 }
 
+#[unsafe(export_name = "move_player")]
 pub fn move_player(
     keyboard_input: Res<ButtonInput<KeyCode>>,
     mut query: Query<&mut Transform, With<Player>>,
