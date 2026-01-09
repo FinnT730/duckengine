@@ -1,17 +1,23 @@
+use bevy::DefaultPlugins;
 use bevy::app::{App, Startup, Update};
 use bevy::asset::Assets;
 use bevy::color::Color;
-use bevy::DefaultPlugins;
-use bevy::prelude::{Camera2d, Circle, ColorMaterial, Commands, Mesh, Mesh2d, MeshMaterial2d, ResMut, Transform, Resource, Component, Res, ButtonInput, KeyCode};
+use bevy::prelude::{
+    ButtonInput, Camera2d, Circle, ColorMaterial, Commands, Component, KeyCode, Mesh, Mesh2d,
+    MeshMaterial2d, Res, ResMut, Resource, Transform,
+};
 
+use DuckEngine::{
+    EntityHandle, LuaComponentType, SpawnCircleRequest, SpawnCubeRequest, SpawnQueue,
+    register_global_functions, register_spawn_functions,
+};
 use mlua::prelude::*;
-use DuckEngine::{register_global_functions, register_spawn_functions, SpawnQueue, LuaComponentType};
 use std::fs;
 
 mod Common;
-mod Renderer;
 mod Editor;
 mod Player;
+mod Renderer;
 
 // ============================================================
 // Embedded Scripts (compiled into the binary)
@@ -26,7 +32,7 @@ const SCRIPT_VEC_TABLE_EXAMPLES: &str = include_str!("../scripts/vec_table_examp
 const DEV_MODE: bool = false;
 
 #[derive(Component)]
-struct CircleComponent{}
+struct CircleComponent {}
 
 // ============================================================
 // Bevy Resource to hold the Lua state and spawn queue
@@ -92,15 +98,17 @@ fn setup(
     }
 
     // Process all queued spawns
-    process_spawn_queue(&mut commands, &mut meshes, &mut materials, &lua_runtime.spawn_queue);
+    process_spawn_queue(
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+        &lua_runtime.spawn_queue,
+    );
 }
 
 /// System to load runtime scripts when pressing keys
 #[unsafe(export_name = "runtime_script_loader")]
-fn runtime_script_loader(
-    keyboard_input: Res<ButtonInput<KeyCode>>,
-    lua_runtime: Res<LuaRuntime>,
-) {
+fn runtime_script_loader(keyboard_input: Res<ButtonInput<KeyCode>>, lua_runtime: Res<LuaRuntime>) {
     // Press R to load the runtime example script
     if keyboard_input.just_pressed(KeyCode::KeyR) {
         println!("Loading runtime script...");
@@ -112,7 +120,8 @@ fn runtime_script_loader(
     // Press V to run the vec/table examples (Lua side)
     if keyboard_input.just_pressed(KeyCode::KeyV) {
         println!("Loading vec_table_examples.lua...");
-        if let Err(e) = lua_runtime.run_script("vec_table_examples.lua", SCRIPT_VEC_TABLE_EXAMPLES) {
+        if let Err(e) = lua_runtime.run_script("vec_table_examples.lua", SCRIPT_VEC_TABLE_EXAMPLES)
+        {
             eprintln!("Failed to run vec_table_examples.lua: {}", e);
         }
     }
@@ -122,7 +131,10 @@ fn runtime_script_loader(
         println!("Running inline runtime code...");
         lua_runtime.exec(r#"
             print("Inline runtime code executed!")
-            spawn_circle(rand(-200, 200), rand(-200, 200), 25, 1.0, 0.0, 1.0, "Circle")
+            local handle = spawn_circle(rand(-200, 200), rand(-200, 200), 25, 1.0, 0.0, 1.0, "Circle")
+            print("Spawned circle with handle: " .. tostring(handle))
+            local cube_handle = spawn_cube(100, 100, 30, 0.0, 1.0, 0.0, {"Circle"})
+            print("Spawned cube with handle: " .. tostring(cube_handle))
         "#).unwrap_or_else(|e| eprintln!("Runtime code failed: {}", e));
     }
 }
@@ -134,23 +146,63 @@ fn process_spawn_queue(
     materials: &mut ResMut<Assets<ColorMaterial>>,
     spawn_queue: &SpawnQueue,
 ) {
-    for request in spawn_queue.drain_circles() {
-        let mut entity = commands.spawn((
-            Mesh2d(meshes.add(Circle::new(request.radius))),
-            MeshMaterial2d(materials.add(Color::srgb(request.r, request.g, request.b))),
-            Transform::from_xyz(request.x, request.y, 0.0),
-        ));
+    for (spawn_type, request, handle) in spawn_queue.drain() {
+        match spawn_type.as_str() {
+            "spawn_circle" => {
+                if let Ok(circle_req) = request.downcast::<SpawnCircleRequest>() {
+                    let req = *circle_req;
+                    let mut entity = commands.spawn((
+                        Mesh2d(meshes.add(Circle::new(req.radius))),
+                        MeshMaterial2d(materials.add(Color::srgb(req.r, req.g, req.b))),
+                        Transform::from_xyz(req.x, req.y, 0.0),
+                    ));
 
-        // Attach component based on Lua request
-        if let Some(component_type) = request.component {
-            match component_type {
-                LuaComponentType::Player => {
-                    entity.insert(Player::Player {});
+                    // Attach components based on Lua request
+                    for component_name in &req.components {
+                        match component_name.as_str() {
+                            "Player" => {
+                                entity.insert(Player::Player {});
+                            }
+                            "Circle" => {
+                                entity.insert(CircleComponent {});
+                            }
+                            _ => {
+                                eprintln!("Unknown component type: {}", component_name);
+                            }
+                        }
+                    }
                 }
-                LuaComponentType::Circle => {
-                    entity.insert(CircleComponent {});
+            }
+            "spawn_cube" => {
+                if let Ok(cube_req) = request.downcast::<SpawnCubeRequest>() {
+                    let req = *cube_req;
+                    // Note: Bevy doesn't have a built-in Cube mesh for 2D, so we'll use a rectangle
+                    // You might want to create a proper cube mesh or use a different shape
+                    use bevy::prelude::Rectangle;
+                    let mut entity = commands.spawn((
+                        Mesh2d(meshes.add(Rectangle::new(req.size, req.size))),
+                        MeshMaterial2d(materials.add(Color::srgb(req.r, req.g, req.b))),
+                        Transform::from_xyz(req.x, req.y, 0.0),
+                    ));
+
+                    // Attach components based on Lua request
+                    for component_name in &req.components {
+                        match component_name.as_str() {
+                            "Player" => {
+                                entity.insert(Player::Player {});
+                            }
+                            "Circle" => {
+                                entity.insert(CircleComponent {});
+                            }
+                            _ => {
+                                eprintln!("Unknown component type: {}", component_name);
+                            }
+                        }
+                    }
                 }
-                // Add more component types here
+            }
+            _ => {
+                eprintln!("Unknown spawn type: {}", spawn_type);
             }
         }
     }
@@ -164,7 +216,12 @@ fn process_lua_spawns(
     mut materials: ResMut<Assets<ColorMaterial>>,
     lua_runtime: ResMut<LuaRuntime>,
 ) {
-    process_spawn_queue(&mut commands, &mut meshes, &mut materials, &lua_runtime.spawn_queue);
+    process_spawn_queue(
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+        &lua_runtime.spawn_queue,
+    );
 }
 
 // ============================================================
@@ -178,7 +235,8 @@ fn main() {
 
     // Register all Lua functions
     register_global_functions(&lua).expect("Failed to register global functions");
-    register_spawn_functions(&lua, spawn_queue.clone()).expect("Failed to register spawn functions");
+    register_spawn_functions(&lua, spawn_queue.clone())
+        .expect("Failed to register spawn functions");
 
     let lua_runtime = LuaRuntime { lua, spawn_queue };
 
@@ -186,9 +244,15 @@ fn main() {
         .add_plugins(DefaultPlugins)
         .insert_resource(lua_runtime)
         .add_systems(Startup, setup)
-        .add_systems(Update, (Player::move_player, process_lua_spawns, runtime_script_loader))
+        .add_systems(
+            Update,
+            (
+                Player::move_player,
+                process_lua_spawns,
+                runtime_script_loader,
+            ),
+        )
         .run();
-
 
     let op: Option<i32> = Some(42);
 }

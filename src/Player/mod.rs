@@ -1,9 +1,8 @@
-use bevy::prelude::*;
 use crate::CircleComponent;
+use bevy::prelude::*;
 
 #[derive(Component)]
-pub struct Player {
-}
+pub struct Player {}
 
 #[unsafe(export_name = "move_player")]
 pub fn move_player(
@@ -12,7 +11,6 @@ pub fn move_player(
     circle_query: Query<&Transform, (With<CircleComponent>, Without<Player>)>,
 ) {
     for mut transform in query.iter_mut() {
-
         for circle_transform in circle_query.iter() {
             if transform.translation.distance(circle_transform.translation) < 60.0 {
                 // Simple collision response: push player back

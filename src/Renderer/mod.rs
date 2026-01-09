@@ -6,4 +6,3 @@ pub struct RenderCtx {
     pub scene: Scene,
     // pub entities: Entities
 }
-

@@ -1,5 +1,158 @@
 use mlua::prelude::*;
 use std::sync::{Arc, Mutex};
+use std::any::Any;
+use std::collections::HashMap;
+
+// ============================================================
+// Entity Handle System - Allows Lua to reference entities
+// ============================================================
+
+/// A handle that Lua can use to reference entities
+/// This is a simple wrapper around a u64 ID
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EntityHandle(pub u64);
+
+impl IntoLua for EntityHandle {
+    #[unsafe(export_name = "into_lua_entity_handle")]
+    fn into_lua(self, _lua: &Lua) -> LuaResult<LuaValue> {
+        Ok(LuaValue::Integer(self.0 as i64))
+    }
+}
+
+impl FromLua for EntityHandle {
+    #[unsafe(export_name = "from_lua_entity_handle")]
+    fn from_lua(value: LuaValue, _: &Lua) -> LuaResult<Self> {
+        match value {
+            LuaValue::Integer(id) => Ok(EntityHandle(id as u64)),
+            LuaValue::Number(n) => Ok(EntityHandle(n as u64)),
+            _ => Err(LuaError::FromLuaConversionError {
+                from: value.type_name(),
+                to: "EntityHandle".to_string(),
+                message: Some("Expected integer or number".to_string()),
+            }),
+        }
+    }
+}
+
+// ============================================================
+// Component Registry - Flexible component system
+// ============================================================
+
+/// Trait for components that can be attached to entities from Lua
+pub trait LuaComponent: Send + Sync + 'static {
+    /// Get the name of this component type (used in Lua)
+    fn name(&self) -> &'static str;
+}
+
+/// Registry for component types that can be created from Lua
+pub struct ComponentRegistry {
+    creators: HashMap<String, Box<dyn Fn(&LuaTable) -> LuaResult<Box<dyn Any + Send + Sync>> + Send + Sync>>,
+}
+
+impl ComponentRegistry {
+    pub fn new() -> Self {
+        Self {
+            creators: HashMap::new(),
+        }
+    }
+
+    /// Register a component type that can be created from Lua
+    pub fn register<F, T>(&mut self, name: &str, creator: F)
+    where
+        F: Fn(&LuaTable) -> LuaResult<T> + Send + Sync + 'static,
+        T: LuaComponent + Send + Sync + 'static,
+    {
+        self.creators.insert(
+            name.to_string(),
+            Box::new(move |table| {
+                let component = creator(table)?;
+                Ok(Box::new(component) as Box<dyn Any + Send + Sync>)
+            }),
+        );
+    }
+
+    /// Create a component from a Lua table
+    pub fn create(&self, name: &str, table: &LuaTable) -> LuaResult<Box<dyn Any + Send + Sync>> {
+        self.creators
+            .get(name)
+            .ok_or_else(|| LuaError::runtime(format!("Unknown component type: {}", name)))?
+            (table)
+    }
+
+    /// Check if a component type is registered
+    pub fn has(&self, name: &str) -> bool {
+        self.creators.contains_key(name)
+    }
+}
+
+impl Default for ComponentRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ============================================================
+// Spawn System - Trait-based spawnable entities
+// ============================================================
+
+/// Trait for types that can be spawned from Lua
+pub trait Spawnable: Send + Sync + 'static {
+    /// The name used in Lua to spawn this entity type
+    fn lua_name() -> &'static str;
+
+    /// Create a spawn request from Lua arguments
+    /// Returns the request and optionally an entity handle
+    fn from_lua_args(lua: &Lua, args: LuaMultiValue) -> LuaResult<(Box<dyn Any + Send + Sync>, Option<EntityHandle>)>;
+}
+
+/// Thread-safe queue for spawn requests
+#[derive(Clone)]
+pub struct SpawnQueue {
+    requests: Arc<Mutex<Vec<(String, Box<dyn Any + Send + Sync>, Option<EntityHandle>)>>>,
+    next_handle: Arc<Mutex<u64>>,
+}
+
+impl SpawnQueue {
+    pub fn new() -> Self {
+        Self {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            next_handle: Arc::new(Mutex::new(1)),
+        }
+    }
+
+    /// Push a spawn request
+    pub fn push<T: Spawnable>(&self, request: T, handle: Option<EntityHandle>) {
+        let name = T::lua_name().to_string();
+        self.requests
+            .lock()
+            .unwrap()
+            .push((name, Box::new(request), handle));
+    }
+
+    /// Drain all spawn requests
+    pub fn drain(&self) -> Vec<(String, Box<dyn Any + Send + Sync>, Option<EntityHandle>)> {
+        let mut queue = self.requests.lock().unwrap();
+        std::mem::take(&mut *queue)
+    }
+
+    /// Generate a new entity handle
+    pub fn next_handle(&self) -> EntityHandle {
+        let mut next = self.next_handle.lock().unwrap();
+        let handle = EntityHandle(*next);
+        *next += 1;
+        handle
+    }
+}
+
+impl Default for SpawnQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ============================================================
+// Helper macros for easy function registration
+// ============================================================
 
 /// Macro to define global Lua functions.
 /// Usage: register_globals!(lua, "lua_name" => rust_fn, "another_name" => another_fn, ...)
@@ -14,22 +167,28 @@ macro_rules! register_globals {
     }};
 }
 
-// ============================================================
-// Spawn Queue - Bridge between Lua and Bevy
-// ============================================================
-
-/// Component types that can be attached via Lua
-#[derive(Debug, Clone)]
-pub enum LuaComponentType {
-    Player,
-    Circle
-    // Add more component types here as needed
-    // Enemy,
-    // Collectible,
-    // etc.
+/// Macro to easily register a spawnable type
+/// Usage: register_spawnable!(lua, queue, SpawnCircleRequest);
+#[macro_export]
+macro_rules! register_spawnable {
+    ($lua:expr, $queue:expr, $type:ty) => {{
+        let queue = $queue.clone();
+        let spawn_fn = $lua.create_function(move |lua: &Lua, args: LuaMultiValue| {
+            let (request, handle) = <$type as $crate::Spawnable>::from_lua_args(lua, args)?;
+            let handle = handle.or_else(|| Some(queue.next_handle()));
+            queue.push(*request.downcast::<$type>().unwrap(), handle);
+            Ok(handle.map(|h| h.0 as i64).unwrap_or(0))
+        })?;
+        $lua.globals().set(<$type as $crate::Spawnable>::lua_name(), spawn_fn)?;
+        Ok::<(), mlua::Error>(())
+    }};
 }
 
-/// A spawn request from Lua
+// ============================================================
+// Example Spawnable Types
+// ============================================================
+
+/// A spawn request for a circle
 #[derive(Debug, Clone)]
 pub struct SpawnCircleRequest {
     pub x: f32,
@@ -38,45 +197,120 @@ pub struct SpawnCircleRequest {
     pub r: f32,
     pub g: f32,
     pub b: f32,
-    pub component: Option<LuaComponentType>,
+    pub components: Vec<String>, // Component names from Lua
 }
 
+impl Spawnable for SpawnCircleRequest {
+    fn lua_name() -> &'static str {
+        "spawn_circle"
+    }
+
+    fn from_lua_args(_lua: &Lua, args: LuaMultiValue) -> LuaResult<(Box<dyn Any + Send + Sync>, Option<EntityHandle>)> {
+        let args_vec: Vec<LuaValue> = args.into_iter().collect();
+
+        // Helper to extract f32 from LuaValue
+        let get_f32 = |idx: usize, default: f32| -> f32 {
+            match args_vec.get(idx) {
+                Some(LuaValue::Number(n)) => *n as f32,
+                Some(LuaValue::Integer(n)) => *n as f32,
+                _ => default,
+            }
+        };
+
+        let x = get_f32(0, 0.0);
+        let y = get_f32(1, 0.0);
+        let radius = get_f32(2, 50.0);
+        let r = get_f32(3, 0.5);
+        let g = get_f32(4, 0.5);
+        let b = get_f32(5, 0.5);
+
+        // Extract component names (can be strings or a table of strings)
+        let mut components = Vec::new();
+        if let Some(LuaValue::String(s)) = args_vec.get(6) {
+            components.push(s.to_str()?.to_string());
+        } else if let Some(LuaValue::Table(t)) = args_vec.get(6) {
+            for pair in t.pairs::<LuaValue, String>() {
+                let (_, value) = pair?;
+                components.push(value);
+            }
+        }
+
+        Ok((
+            Box::new(SpawnCircleRequest {
+                x, y, radius, r, g, b, components,
+            }),
+            None, // Let the queue generate the handle
+        ))
+    }
+}
+
+/// A spawn request for a cube
 #[derive(Debug, Clone)]
-pub struct CubeCircleRequest {
+pub struct SpawnCubeRequest {
     pub x: f32,
     pub y: f32,
     pub size: f32,
     pub r: f32,
     pub g: f32,
     pub b: f32,
-    pub component: Option<LuaComponentType>,
+    pub components: Vec<String>,
 }
 
-/// Thread-safe queue for spawn requests
-#[derive(Default, Clone)]
-pub struct SpawnQueue {
-    pub circles: Arc<Mutex<Vec<SpawnCircleRequest>>>,
-}
+impl Spawnable for SpawnCubeRequest {
+    fn lua_name() -> &'static str {
+        "spawn_cube"
+    }
 
-impl SpawnQueue {
-    pub fn new() -> Self {
-        Self {
-            circles: Arc::new(Mutex::new(Vec::new())),
+    fn from_lua_args(_lua: &Lua, args: LuaMultiValue) -> LuaResult<(Box<dyn Any + Send + Sync>, Option<EntityHandle>)> {
+        let args_vec: Vec<LuaValue> = args.into_iter().collect();
+
+        let get_f32 = |idx: usize, default: f32| -> f32 {
+            match args_vec.get(idx) {
+                Some(LuaValue::Number(n)) => *n as f32,
+                Some(LuaValue::Integer(n)) => *n as f32,
+                _ => default,
+            }
+        };
+
+        let x = get_f32(0, 0.0);
+        let y = get_f32(1, 0.0);
+        let size = get_f32(2, 50.0);
+        let r = get_f32(3, 0.5);
+        let g = get_f32(4, 0.5);
+        let b = get_f32(5, 0.5);
+
+        let mut components = Vec::new();
+        if let Some(LuaValue::String(s)) = args_vec.get(6) {
+            components.push(s.to_str()?.to_string());
+        } else if let Some(LuaValue::Table(t)) = args_vec.get(6) {
+            for pair in t.pairs::<LuaValue, String>() {
+                let (_, value) = pair?;
+                components.push(value);
+            }
         }
-    }
 
-    pub fn push_circle(&self, request: SpawnCircleRequest) {
-        self.circles.lock().unwrap().push(request);
-    }
-
-    pub fn drain_circles(&self) -> Vec<SpawnCircleRequest> {
-        let mut queue = self.circles.lock().unwrap();
-        std::mem::take(&mut *queue)
+        Ok((
+            Box::new(SpawnCubeRequest {
+                x, y, size, r, g, b, components,
+            }),
+            None,
+        ))
     }
 }
 
 // ============================================================
-// Define your global functions here
+// Legacy Component Type (for backward compatibility)
+// ============================================================
+
+/// Component types that can be attached via Lua (legacy, use ComponentRegistry for new code)
+#[derive(Debug, Clone)]
+pub enum LuaComponentType {
+    Player,
+    Circle,
+}
+
+// ============================================================
+// Utility Functions
 // ============================================================
 
 pub fn hello(_: &Lua, name: String) -> LuaResult<()> {
@@ -97,6 +331,7 @@ pub fn random_number(_: &Lua, (lower, upper): (i32, i32)) -> LuaResult<i32> {
     let mut rng = rand::thread_rng();
     Ok(rng.gen_range(lower..upper))
 }
+
 pub fn random_number_(_: &Lua) -> LuaResult<i32> {
     use rand::Rng;
     let mut rng = rand::thread_rng();
@@ -105,12 +340,10 @@ pub fn random_number_(_: &Lua) -> LuaResult<i32> {
 
 // Rust Vec of any kind of type to Lua table
 #[unsafe(export_name = "vec_to_lua_table")]
-// Public, non-generic wrapper with default type i32 for easy registration.
 pub fn vec_to_lua_table(lua: &Lua, vec: Vec<i32>) -> LuaResult<LuaTable> {
     vec_to_lua_table_generic::<i32>(lua, vec)
 }
 
-// Generic implementation accepting any T that can be converted to Lua values.
 pub fn vec_to_lua_table_generic<T>(lua: &Lua, vec: Vec<T>) -> LuaResult<LuaTable>
 where
     T: IntoLua + Clone + Send + Sync + 'static,
@@ -122,7 +355,6 @@ where
     Ok(table)
 }
 
-// lua Table to Rust Vec of any kind of type (generic, for internal use)
 fn lua_table_to_vec<T: 'static + Send + Sync + Clone + mlua::FromLua>(_lua: &Lua, table: LuaTable) -> LuaResult<Vec<T>> {
     let mut vec = Vec::new();
     for pair in table.pairs::<LuaValue, T>() {
@@ -132,27 +364,23 @@ fn lua_table_to_vec<T: 'static + Send + Sync + Clone + mlua::FromLua>(_lua: &Lua
     Ok(vec)
 }
 
-// Concrete wrapper for i32 tables (for Lua registration)
 pub fn lua_table_to_vec_i32(_lua: &Lua, table: LuaTable) -> LuaResult<Vec<i32>> {
     lua_table_to_vec::<i32>(_lua, table)
 }
 
-// Concrete wrapper for f64 tables
 pub fn lua_table_to_vec_f64(_lua: &Lua, table: LuaTable) -> LuaResult<Vec<f64>> {
     lua_table_to_vec::<f64>(_lua, table)
 }
 
-// Concrete wrapper for String tables
 pub fn lua_table_to_vec_string(_lua: &Lua, table: LuaTable) -> LuaResult<Vec<String>> {
     lua_table_to_vec::<String>(_lua, table)
 }
 
 // ============================================================
-// Register all global functions with a single call
+// Registration Functions
 // ============================================================
 
 /// Registers all global functions into the Lua state.
-/// Call this once after creating your Lua instance.
 #[unsafe(export_name = "register_global_functions")]
 pub fn register_global_functions(lua: &Lua) -> LuaResult<()> {
     register_globals!(lua,
@@ -169,67 +397,12 @@ pub fn register_global_functions(lua: &Lua) -> LuaResult<()> {
 }
 
 /// Registers spawn functions that use the provided SpawnQueue.
-/// This allows Lua to queue entity spawns that Bevy will process.
+/// This automatically registers all types that implement Spawnable.
 #[unsafe(export_name = "register_spawn_functions")]
 pub fn register_spawn_functions(lua: &Lua, spawn_queue: SpawnQueue) -> LuaResult<()> {
-    let queue = spawn_queue.clone();
-
-    // spawn_circle(x, y, radius, r, g, b, component_name?)
-    // Example: spawn_circle(100, 200, 50, 1.0, 0.0, 0.0, "Player")
-    let spawn_circle = lua.create_function(move |_, args: LuaMultiValue| {
-        let args_vec: Vec<LuaValue> = args.into_iter().collect();
-
-        let x: f32 = match args_vec.get(0) {
-            Some(LuaValue::Number(n)) => *n as f32,
-            Some(LuaValue::Integer(n)) => *n as f32,
-            _ => return Err(LuaError::runtime("spawn_circle: x must be a number")),
-        };
-        let y: f32 = match args_vec.get(1) {
-            Some(LuaValue::Number(n)) => *n as f32,
-            Some(LuaValue::Integer(n)) => *n as f32,
-            _ => return Err(LuaError::runtime("spawn_circle: y must be a number")),
-        };
-        let radius: f32 = match args_vec.get(2) {
-            Some(LuaValue::Number(n)) => *n as f32,
-            Some(LuaValue::Integer(n)) => *n as f32,
-            _ => return Err(LuaError::runtime("spawn_circle: radius must be a number")),
-        };
-        let r: f32 = match args_vec.get(3) {
-            Some(LuaValue::Number(n)) => *n as f32,
-            Some(LuaValue::Integer(n)) => *n as f32,
-            _ => 0.5, // default gray
-        };
-        let g: f32 = match args_vec.get(4) {
-            Some(LuaValue::Number(n)) => *n as f32,
-            Some(LuaValue::Integer(n)) => *n as f32,
-            _ => 0.5,
-        };
-        let b: f32 = match args_vec.get(5) {
-            Some(LuaValue::Number(n)) => *n as f32,
-            Some(LuaValue::Integer(n)) => *n as f32,
-            _ => 0.5,
-        };
-        let component: Option<LuaComponentType> = match args_vec.get(6) {
-            Some(LuaValue::String(s)) => {
-                match s.to_str()?.as_ref() {
-                    "Player" => Some(LuaComponentType::Player),
-                    "Circle" => Some(LuaComponentType::Circle),
-                    // Add more component mappings here
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
-
-        queue.push_circle(SpawnCircleRequest {
-            x, y, radius, r, g, b, component,
-        });
-
-        Ok(())
-    })?;
-
-    lua.globals().set("spawn_circle", spawn_circle)?;
-
+    register_spawnable!(lua, spawn_queue, SpawnCircleRequest);
+    register_spawnable!(lua, spawn_queue, SpawnCubeRequest);
+    // Add more spawnable types here as needed
     Ok(())
 }
 
