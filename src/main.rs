@@ -13,6 +13,18 @@ mod Renderer;
 mod Editor;
 mod Player;
 
+// ============================================================
+// Embedded Scripts (compiled into the binary)
+// ============================================================
+
+const SCRIPT_STARTUP: &str = include_str!("../scripts/startup.lua");
+const SCRIPT_RUNTIME_EXAMPLE: &str = include_str!("../scripts/runtime_example.lua");
+const SCRIPT_VEC_TABLE_EXAMPLES: &str = include_str!("../scripts/vec_table_examples.lua");
+
+/// Set to true during development to load scripts from files instead of embedded.
+/// Set to false for release builds to use embedded scripts.
+const DEV_MODE: bool = false;
+
 #[derive(Component)]
 struct CircleComponent{}
 
@@ -27,11 +39,25 @@ struct LuaRuntime {
 }
 
 impl LuaRuntime {
-    /// Load and execute a Lua script from a file
-    pub fn load_script(&self, path: &str) -> Result<(), mlua::Error> {
-        let script = fs::read_to_string(path)
-            .map_err(|e| mlua::Error::external(e))?;
-        self.lua.load(&script).exec()
+    /// Load and execute a script.
+    /// In DEV_MODE: tries to load from file first, falls back to embedded.
+    /// In release: uses embedded script directly.
+    pub fn run_script(&self, name: &str, embedded: &str) -> Result<(), mlua::Error> {
+        if DEV_MODE {
+            // Development: try file first for hot-reloading
+            let path = format!("scripts/{}", name);
+            match fs::read_to_string(&path) {
+                Ok(script) => {
+                    println!("[DEV] Loaded {} from file", name);
+                    return self.lua.load(&script).exec();
+                }
+                Err(_) => {
+                    println!("[DEV] File not found, using embedded {}", name);
+                }
+            }
+        }
+        // Release or fallback: use embedded script
+        self.lua.load(embedded).exec()
     }
 
     /// Execute a Lua code string directly
@@ -59,17 +85,10 @@ fn setup(
     Common::lua_utils::run_all_demos(&lua_runtime.lua);
 
     // ========================================================
-    // Load startup script from file
+    // Load startup script (embedded or from file in dev mode)
     // ========================================================
-    if let Err(e) = lua_runtime.load_script("scripts/startup.lua") {
-        eprintln!("Failed to load startup.lua: {}", e);
-
-        // Fallback: run inline script if file doesn't exist
-        lua_runtime.exec(r#"
-            print("Running fallback inline script...")
-            spawn_circle(0, 0, 50, 1.0, 0.0, 0.0, "Player")
-            spawn_circle(100, 100, 30, 0.0, 1.0, 0.0, "Circle")
-        "#).expect("Fallback script failed");
+    if let Err(e) = lua_runtime.run_script("startup.lua", SCRIPT_STARTUP) {
+        eprintln!("Failed to run startup.lua: {}", e);
     }
 
     // Process all queued spawns
@@ -85,16 +104,16 @@ fn runtime_script_loader(
     // Press R to load the runtime example script
     if keyboard_input.just_pressed(KeyCode::KeyR) {
         println!("Loading runtime script...");
-        if let Err(e) = lua_runtime.load_script("scripts/runtime_example.lua") {
-            eprintln!("Failed to load runtime_example.lua: {}", e);
+        if let Err(e) = lua_runtime.run_script("runtime_example.lua", SCRIPT_RUNTIME_EXAMPLE) {
+            eprintln!("Failed to run runtime_example.lua: {}", e);
         }
     }
 
     // Press V to run the vec/table examples (Lua side)
     if keyboard_input.just_pressed(KeyCode::KeyV) {
         println!("Loading vec_table_examples.lua...");
-        if let Err(e) = lua_runtime.load_script("scripts/vec_table_examples.lua") {
-            eprintln!("Failed to load vec_table_examples.lua: {}", e);
+        if let Err(e) = lua_runtime.run_script("vec_table_examples.lua", SCRIPT_VEC_TABLE_EXAMPLES) {
+            eprintln!("Failed to run vec_table_examples.lua: {}", e);
         }
     }
 
@@ -169,4 +188,7 @@ fn main() {
         .add_systems(Startup, setup)
         .add_systems(Update, (Player::move_player, process_lua_spawns, runtime_script_loader))
         .run();
+
+
+    let op: Option<i32> = Some(42);
 }

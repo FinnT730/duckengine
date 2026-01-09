@@ -41,6 +41,17 @@ pub struct SpawnCircleRequest {
     pub component: Option<LuaComponentType>,
 }
 
+#[derive(Debug, Clone)]
+pub struct CubeCircleRequest {
+    pub x: f32,
+    pub y: f32,
+    pub size: f32,
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub component: Option<LuaComponentType>,
+}
+
 /// Thread-safe queue for spawn requests
 #[derive(Default, Clone)]
 pub struct SpawnQueue {
