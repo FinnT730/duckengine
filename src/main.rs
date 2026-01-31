@@ -8,8 +8,8 @@ use bevy::prelude::{
 };
 
 use DuckEngine::{
-    EntityHandle, LuaComponentType, SpawnCircleRequest, SpawnCubeRequest, SpawnQueue,
-    register_global_functions, register_spawn_functions,
+    EntityHandle, EntityQueryRegistry, LuaComponentType, SpawnCircleRequest, SpawnCubeRequest, SpawnQueue,
+    register_global_functions, register_query_functions, register_spawn_functions,
 };
 use mlua::prelude::*;
 use std::fs;
@@ -31,6 +31,10 @@ const SCRIPT_VEC_TABLE_EXAMPLES: &str = include_str!("../scripts/vec_table_examp
 /// Set to false for release builds to use embedded scripts.
 const DEV_MODE: bool = false;
 
+/// Set to true to save compiled Lua bytecode to files after loading scripts.
+/// Bytecode files will be saved to the "bytecode/" directory.
+const SAVE_BYTECODE: bool = true;
+
 #[derive(Component)]
 struct CircleComponent {}
 
@@ -42,6 +46,7 @@ struct CircleComponent {}
 struct LuaRuntime {
     lua: Lua,
     spawn_queue: SpawnQueue,
+    query_registry: EntityQueryRegistry,
 }
 
 impl LuaRuntime {
@@ -49,26 +54,71 @@ impl LuaRuntime {
     /// In DEV_MODE: tries to load from file first, falls back to embedded.
     /// In release: uses embedded script directly.
     pub fn run_script(&self, name: &str, embedded: &str) -> Result<(), mlua::Error> {
-        if DEV_MODE {
+        let script_content = if DEV_MODE {
             // Development: try file first for hot-reloading
             let path = format!("scripts/{}", name);
             match fs::read_to_string(&path) {
                 Ok(script) => {
                     println!("[DEV] Loaded {} from file", name);
-                    return self.lua.load(&script).exec();
+                    script
                 }
                 Err(_) => {
                     println!("[DEV] File not found, using embedded {}", name);
+                    embedded.to_string()
                 }
             }
+        } else {
+            // Release or fallback: use embedded script
+            embedded.to_string()
+        };
+
+        // Load and execute the script
+        let chunk = self.lua.load(&script_content);
+        chunk.exec()?;
+
+        // Save bytecode if enabled
+        if SAVE_BYTECODE {
+            if let Err(e) = self.save_bytecode(name, &script_content) {
+                eprintln!("Warning: Failed to save bytecode for {}: {}", name, e);
+            }
         }
-        // Release or fallback: use embedded script
-        self.lua.load(embedded).exec()
+
+        Ok(())
     }
 
     /// Execute a Lua code string directly
     pub fn exec(&self, code: &str) -> Result<(), mlua::Error> {
         self.lua.load(code).exec()
+    }
+
+    /// Save compiled bytecode to a file
+    fn save_bytecode(&self, script_name: &str, source: &str) -> Result<(), Box<dyn std::error::Error>> {
+        // Create bytecode directory if it doesn't exist
+        fs::create_dir_all("bytecode")?;
+
+        // Load the script as a function and dump its bytecode
+        // We wrap it in a function so we can dump it
+        let wrapped_code = format!("return function()\n{}\nend", source);
+        let chunk = self.lua.load(&wrapped_code);
+        
+        // Execute to get the function, then dump it
+        let func: LuaFunction = chunk.call(())?;
+        
+        // Use string.dump to get the bytecode by calling it directly in Lua
+        let globals = self.lua.globals();
+        let string_table: LuaTable = globals.get("string")?;
+        let dump: LuaFunction = string_table.get("dump")?;
+        let bytecode_string: LuaString = dump.call(func)?;
+        // Convert LuaString to bytes - LuaString implements AsRef<[u8]>
+        let bytecode = bytecode_string.as_bytes().to_vec();
+
+        // Save to file (change extension to .luac)
+        let output_name = script_name.replace(".lua", ".luac");
+        let output_path = format!("bytecode/{}", output_name);
+        fs::write(&output_path, bytecode)?;
+        
+        println!("[BYTECODE] Saved bytecode to {}", output_path);
+        Ok(())
     }
 }
 
@@ -103,6 +153,7 @@ fn setup(
         &mut meshes,
         &mut materials,
         &lua_runtime.spawn_queue,
+        &lua_runtime.query_registry,
     );
 }
 
@@ -145,8 +196,12 @@ fn process_spawn_queue(
     meshes: &mut ResMut<Assets<Mesh>>,
     materials: &mut ResMut<Assets<ColorMaterial>>,
     spawn_queue: &SpawnQueue,
+    query_registry: &EntityQueryRegistry,
 ) {
     for (spawn_type, request, handle) in spawn_queue.drain() {
+        let entity_handle = handle.unwrap_or_else(|| spawn_queue.next_handle());
+        let mut component_names = Vec::new();
+
         match spawn_type.as_str() {
             "spawn_circle" => {
                 if let Ok(circle_req) = request.downcast::<SpawnCircleRequest>() {
@@ -159,6 +214,7 @@ fn process_spawn_queue(
 
                     // Attach components based on Lua request
                     for component_name in &req.components {
+                        component_names.push(component_name.clone());
                         match component_name.as_str() {
                             "Player" => {
                                 entity.insert(Player::Player {});
@@ -187,6 +243,7 @@ fn process_spawn_queue(
 
                     // Attach components based on Lua request
                     for component_name in &req.components {
+                        component_names.push(component_name.clone());
                         match component_name.as_str() {
                             "Player" => {
                                 entity.insert(Player::Player {});
@@ -205,6 +262,11 @@ fn process_spawn_queue(
                 eprintln!("Unknown spawn type: {}", spawn_type);
             }
         }
+
+        // Register the entity in the query registry
+        if !component_names.is_empty() {
+            query_registry.register_entity(entity_handle, component_names);
+        }
     }
 }
 
@@ -221,6 +283,7 @@ fn process_lua_spawns(
         &mut meshes,
         &mut materials,
         &lua_runtime.spawn_queue,
+        &lua_runtime.query_registry,
     );
 }
 
@@ -229,16 +292,23 @@ fn process_lua_spawns(
 // ============================================================
 #[unsafe(export_name = "duck_main")]
 fn main() {
-    // Create the spawn queue and Lua runtime
+    // Create the spawn queue, query registry, and Lua runtime
     let spawn_queue = SpawnQueue::new();
+    let query_registry = EntityQueryRegistry::new();
     let lua = Lua::new();
 
     // Register all Lua functions
     register_global_functions(&lua).expect("Failed to register global functions");
     register_spawn_functions(&lua, spawn_queue.clone())
         .expect("Failed to register spawn functions");
+    register_query_functions(&lua, query_registry.clone())
+        .expect("Failed to register query functions");
 
-    let lua_runtime = LuaRuntime { lua, spawn_queue };
+    let lua_runtime = LuaRuntime {
+        lua,
+        spawn_queue,
+        query_registry,
+    };
 
     App::new()
         .add_plugins(DefaultPlugins)

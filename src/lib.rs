@@ -377,6 +377,88 @@ pub fn lua_table_to_vec_string(_lua: &Lua, table: LuaTable) -> LuaResult<Vec<Str
 }
 
 // ============================================================
+// Entity Query System - Allows Lua to query entities
+// ============================================================
+
+/// Registry that maps EntityHandle to component names for querying
+/// This allows Lua to query entities by component type
+#[derive(Clone, Default)]
+pub struct EntityQueryRegistry {
+    /// Maps component name -> Vec of EntityHandles that have that component
+    component_to_handles: Arc<Mutex<HashMap<String, Vec<EntityHandle>>>>,
+    /// Maps EntityHandle -> component names (for reverse lookup)
+    handle_to_components: Arc<Mutex<HashMap<EntityHandle, Vec<String>>>>,
+}
+
+impl EntityQueryRegistry {
+    pub fn new() -> Self {
+        Self {
+            component_to_handles: Arc::new(Mutex::new(HashMap::new())),
+            handle_to_components: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Register an entity with its components
+    pub fn register_entity(&self, handle: EntityHandle, component_names: Vec<String>) {
+        let mut comp_to_handles = self.component_to_handles.lock().unwrap();
+        let mut handle_to_comp = self.handle_to_components.lock().unwrap();
+
+        // Remove old component associations
+        if let Some(old_components) = handle_to_comp.get(&handle) {
+            for comp_name in old_components {
+                if let Some(handles) = comp_to_handles.get_mut(comp_name) {
+                    handles.retain(|&h| h != handle);
+                }
+            }
+        }
+
+        // Add new associations
+        for comp_name in &component_names {
+            comp_to_handles
+                .entry(comp_name.clone())
+                .or_insert_with(Vec::new)
+                .push(handle);
+        }
+
+        handle_to_comp.insert(handle, component_names);
+    }
+
+    /// Query entities by component name
+    pub fn query_component(&self, component_name: &str) -> Vec<EntityHandle> {
+        self.component_to_handles
+            .lock()
+            .unwrap()
+            .get(component_name)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Get all components for an entity
+    pub fn get_entity_components(&self, handle: EntityHandle) -> Vec<String> {
+        self.handle_to_components
+            .lock()
+            .unwrap()
+            .get(&handle)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Remove an entity from the registry
+    pub fn remove_entity(&self, handle: EntityHandle) {
+        let mut comp_to_handles = self.component_to_handles.lock().unwrap();
+        let mut handle_to_comp = self.handle_to_components.lock().unwrap();
+
+        if let Some(components) = handle_to_comp.remove(&handle) {
+            for comp_name in components {
+                if let Some(handles) = comp_to_handles.get_mut(&comp_name) {
+                    handles.retain(|&h| h != handle);
+                }
+            }
+        }
+    }
+}
+
+// ============================================================
 // Registration Functions
 // ============================================================
 
@@ -393,6 +475,40 @@ pub fn register_global_functions(lua: &Lua) -> LuaResult<()> {
         "toVecFloat" => lua_table_to_vec_f64,
         "toVecString" => lua_table_to_vec_string,
     )?;
+    Ok(())
+}
+
+/// Registers query functions that allow Lua to query entities by component.
+#[unsafe(export_name = "register_query_functions")]
+pub fn register_query_functions(lua: &Lua, registry: EntityQueryRegistry) -> LuaResult<()> {
+    // Clone registry for each closure
+    let reg1 = registry.clone();
+    let reg2 = registry.clone();
+
+    // query_component(component_name) -> returns table of entity handles
+    let query_component_fn = lua.create_function(move |lua: &Lua, component_name: String| -> LuaResult<LuaTable> {
+        let handles = reg1.query_component(&component_name);
+        let table = lua.create_table()?;
+        for (i, handle) in handles.iter().enumerate() {
+            table.set(i + 1, handle.0 as i64)?;
+        }
+        Ok(table)
+    })?;
+
+    // query_entity(handle) -> returns table of component names
+    let query_entity_fn = lua.create_function(move |lua: &Lua, handle_id: i64| -> LuaResult<LuaTable> {
+        let handle = EntityHandle(handle_id as u64);
+        let components = reg2.get_entity_components(handle);
+        let table = lua.create_table()?;
+        for (i, comp_name) in components.iter().enumerate() {
+            table.set(i + 1, comp_name.clone())?;
+        }
+        Ok(table)
+    })?;
+
+    lua.globals().set("query_component", query_component_fn)?;
+    lua.globals().set("query_entity", query_entity_fn)?;
+
     Ok(())
 }
 
